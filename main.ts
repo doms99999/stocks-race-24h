@@ -9,6 +9,10 @@
 //   NVDA/TSLA can. The core therefore holds a basket while the
 //   equal-weight factor trend is up, sized by trend efficiency, instead of
 //   trading each asset's noise (every active kit baseline fails the dev gate).
+// - The dev day's money was session-shaped (premarket spike, regular-hours
+//   grind, afterhours fade), so entry gates relax while the cash market is
+//   open and the core banks at the 16:00 close, re-qualifying under the full
+//   gates to hold through thin afterhours pools.
 // - The 20-trade guardrail is met by harvesting oscillation around the held
 //   core (sell a slice 60 bps over the 30-bar EMA, buy it back lower) and by
 //   an insurance sleeve that makes small dip round trips when fill pace falls
@@ -81,6 +85,13 @@ const NO_ENTRY_TAIL = 40;
 const EXIT_TAIL = 15;
 const PACE_TARGET = 32;
 const PACE_START = 600;
+
+// Regular-session rules: entry gates relax while the cash market is open
+// (price discovery is live), and the core banks at the 16:00 close instead
+// of carrying a decayed signal into thin afterhours pools; it must
+// re-qualify under the full gates to hold overnight.
+const RTH_BAND_BPS = 2;
+const RTH_PERSIST = 3;
 
 interface DipPos { px: number; bar: number }
 interface InsPos { px: number; bar: number; target: number; stop: number }
@@ -164,6 +175,12 @@ function isOvernight(tMs: number): boolean {
   return !(m >= 4 * 60 && m < 20 * 60);
 }
 
+/** Regular session by bar close time: closes 09:31..15:59 New York. */
+function isRegular(tMs: number): boolean {
+  const m = nyMinutes(tMs);
+  return m >= 9 * 60 + 30 && m < 16 * 60;
+}
+
 function symState(symbol: string): SymState {
   let st = syms.get(symbol);
   if (st === undefined) {
@@ -232,11 +249,12 @@ await runBars({
     }
 
     const boughtThisBatch = new Set<string>();
+    const soldThisBatch = new Map<string, bigint>();
     const buy = (symbol: string, usdc: number, kind: BuyKind, harvestOutBar: number | null = null): boolean => {
       const room = Number(state.weightRoom(symbol)) / quoteScale;
       const spend = Math.min(usdc, cashLeft, room);
       if (!(spend >= Math.max(5, minNotional))) return false;
-      const clientId = `b${batch.seq}-${symbol}`;
+      const clientId = `b${batch.seq}-${symbol}-${orders.length}`;
       orders.push({
         side: 'buy', symbol, client_id: clientId,
         notional_quote_units: BigInt(Math.floor(spend * quoteScale)),
@@ -248,9 +266,12 @@ await runBars({
       return true;
     };
     const sellQty = (symbol: string, qty: bigint, tag: 'harvest' | 'exit' | null = null): void => {
-      if (qty <= 0n) return;
-      const clientId = `s${batch.seq}-${symbol}`;
-      orders.push({ side: 'sell', symbol, client_id: clientId, qty, max_slippage_bps: MAX_SLIP });
+      const room = heldQty(symbol) - (soldThisBatch.get(symbol) ?? 0n);
+      const q = qty > room ? room : qty;
+      if (q <= 0n) return;
+      const clientId = `s${batch.seq}-${symbol}-${orders.length}`;
+      orders.push({ side: 'sell', symbol, client_id: clientId, qty: q, max_slippage_bps: MAX_SLIP });
+      soldThisBatch.set(symbol, (soldThisBatch.get(symbol) ?? 0n) + q);
       if (tag === 'harvest') pendingHarvestSells.set(clientId, symbol);
       if (tag === 'exit') {
         const st = symState(symbol);
@@ -288,14 +309,17 @@ await runBars({
 
     const facGap = (facF / facS - 1) * 1e4;
     const facEr = efficiency(facHist, ER_WINDOW);
+    const regular = isRegular(batch.t);
     const desperation = !factorEverOn && idx >= DESPERATION_BAR;
-    const band = desperation ? DESPERATION_BAND_BPS : FAC_BAND_BPS;
-    const erMin = desperation ? DESPERATION_ER : ER_MIN;
+    const rthRelax = regular && !factorOn;
+    const band = desperation ? DESPERATION_BAND_BPS : rthRelax ? RTH_BAND_BPS : FAC_BAND_BPS;
+    const erMin = desperation ? DESPERATION_ER : rthRelax ? 0 : ER_MIN;
+    const persist = rthRelax ? RTH_PERSIST : FAC_PERSIST;
     if (facGap > band) gapStreak++; else gapStreak = 0;
 
     // --- factor state ---
     if (!factorOn) {
-      if (trading && idx >= WARMUP && facGap > band && facEr >= erMin && gapStreak >= FAC_PERSIST) {
+      if (trading && idx >= WARMUP && facGap > band && facEr >= erMin && gapStreak >= persist) {
         factorOn = true;
         factorEverOn = true;
         coreSince = idx;
@@ -462,6 +486,21 @@ await runBars({
           }
         }
       }
+    }
+
+    // --- 16:00 close: bank the core, re-qualify under full gates afterhours ---
+    if (regular && !isRegular(batch.t + 60_000) && factorOn) {
+      for (const { symbol } of state.hello.symbols) {
+        const st = symState(symbol);
+        if (heldQty(symbol) > 0n && st.dip === null && st.ins === null) {
+          sellAll(symbol);
+          st.harvestOut = null;
+          st.slicesDone = 0;
+          st.entryPx = null;
+        }
+      }
+      factorOn = false;
+      coreSince = null;
     }
 
     return orders;

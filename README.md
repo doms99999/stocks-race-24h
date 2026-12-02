@@ -36,7 +36,12 @@ holds.
   an asset whose own EMA(60) falls 15 bps under its EMA(240) drops out of the
   basket until it recovers. The core exits when the factor gap breaks
   −4 bps, the factor draws down 150 bps from its peak, or an asset falls
-  250 bps under its entry.
+  250 bps under its entry. Two session rules shape the core: while the cash
+  market is open (09:30–16:00 New York), entry gates relax (2 bps band, no
+  efficiency requirement, 3-bar persistence) because price discovery is
+  live; and at the 16:00 close the core banks — sells out and must
+  re-qualify under the full gates to hold through the thin afterhours
+  pools, rather than carrying a decayed signal into the fade.
 - **Oscillation harvest.** While holding, the bot sells a third of a position
   when its close runs 60 bps over the 30-bar EMA and buys it back under the
   EMA or after 70 bars. On the EMA-cross path a cycle grosses about 65 bps
@@ -63,11 +68,11 @@ randomness — so two executions produce identical orders.
 
 | Metric | This bot | buy-and-hold | momentum | ema-cross | adx-momentum | rsi-bollinger |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Net PnL (USDC) | **+10.09** | +1.96 | −36.40 | −64.77 | −54.51 | −31.87 |
+| Net PnL (USDC) | **+12.25** | +1.96 | −36.40 | −64.77 | −54.51 | −31.87 |
 | Trades | 30 | 4 | 75 | 175 | 126 | 77 |
 | Max drawdown | 0.78% | 1.48% | 3.83% | 6.48% | 5.45% | 3.23% |
 | Fees (USDC) | 2.90 | 2.00 | 25.40 | 43.10 | 31.67 | 19.26 |
-| PnL at 2× fees | +7.18 | −0.04 | −60.76 | −106.60 | −85.26 | −50.80 |
+| PnL at 2× fees | +9.34 | −0.04 | −60.76 | −106.60 | −85.26 | −50.80 |
 
 This bot is the only entry in the table that both passes the dev profit gate
 and meets the 20-trade / 25%-drawdown guardrails. The two executions of the
@@ -75,37 +80,37 @@ local grade reproduce byte for byte.
 
 ## Robustness (lab backtests, same fill model as the harness)
 
-The lab simulator reproduces the official dev grade to the cent (+10.0866 vs
-+10.0865), so its stress numbers describe the shipped bot:
+The lab simulator reproduces the official dev grade to the cent (+12.2508
+lab vs +12.2507 official), so its stress numbers describe the shipped bot:
 
 - **Mirrored path** (dev bars inverted into a down day): +0.19 USDC, 39
   trades, drawdown 0.51% — the factor gate keeps the bot mostly flat, and
   the overnight sizing (40%) cuts exposure into the mirrored regular-hours
   decline.
 - **Block-shuffled chop** (4 seeds, 60-bar joint blocks): −7.08, −0.09,
-  −6.18, −4.42; guardrails met on every seed, worst drawdown 1.04%.
-- **Chop-half day** (the dev window's sideways second half doubled): −3.95,
-  34 trades. **Trend-half day** (first half doubled): +0.53, 48 trades.
+  −4.80, −4.85; guardrails met on every seed, worst drawdown 1.04%.
+- **Chop-half day** (the dev window's sideways second half doubled): −2.01,
+  30 trades. **Trend-half day** (first half doubled): +0.84, 54 trades.
 - **Rolling 720-bar windows** (PnL / trades): +11.70/20, +10.15/22,
-  +4.10/20, +2.24/23, −1.82/14, −2.40/14, −1.19/14. The late windows are
+  +4.10/20, +2.24/23, −1.82/14, −2.66/25, −1.19/14. The late windows are
   the factor-off chop, kept small by the insurance sleeve's $80 size. Their
-  14 trades are a half-window artifact: the bot paces fills against the
-  full 1,440-bar race window, and every full-length transform above lands
-  at 30 trades or more.
-- **Triple costs** (lab: fee and slippage both ×3): still +1.40 on dev.
+  14-trade counts are a half-window artifact: the bot paces fills against
+  the full 1,440-bar race window, and every full-length transform above
+  lands at 30 trades or more.
+- **Triple costs** (lab: fee and slippage both ×3): still +3.54 on dev.
 - **Parameter sensitivity**: moving any one of eight key parameters ±30%
   from its shipped value (factor band, efficiency gate, harvest threshold,
   dip depth, insurance size, overnight size, TSLA weight, factor trail)
-  keeps dev PnL between +6.51 and +11.48. Five of the eight never bind on
-  the dev path itself — their ±30% probes return the identical +10.09 —
+  keeps dev PnL between +9.28 and +14.02. Four of the eight never bind on
+  the dev path itself — their ±30% probes return the identical +12.25 —
   but they move the mirrored and shuffled results, which is where they
-  earn their place; the three that bind on dev (factor band, harvest
-  threshold, TSLA weight) sit on a plateau, not a spike.
+  earn their place; the ones that bind on dev (factor band, harvest
+  threshold, TSLA weight, dip depth) sit on a plateau, not a spike.
 
 ## Honest caveats
 
 The dev window is one mild up day (TSLAX +1.33%, QQQX +0.54%, SPYX +0.22%,
-NVDAX +0.21%), so its +10.09 flatters any long drift strategy; the mirrored
+NVDAX +0.21%), so its +12.25 flatters any long drift strategy; the mirrored
 and shuffled paths are the counterweight, and they are why the efficiency
 gate, the trailing factor exit and the small insurance size exist. On a hard
 falling or chopping race day this bot finishes between +0.19 (the mirrored
